@@ -1,0 +1,40 @@
+project structure
+
+serverless-ai-agent/
+├── .github/
+│   └── workflows/
+│       └── ci-cd.yml            # Automated test, Docker build, ECR push & Terraform deploy
+├── .vscode/
+│   └── settings.json            # Python interpreter, ruff linter, pytest integration
+├── docker/
+│   └── Dockerfile               # Multi-stage AWS Lambda Python 3.12 container image
+├── infra/                       # Terraform Infrastructure as Code
+│   ├── bootstrap/               # One-time S3 + DynamoDB state backend & GitHub OIDC
+│   └── environments/
+│       └── dev/
+│           ├── main.tf          # ECR, Lambda, DynamoDB, API Gateway, IAM, CloudWatch
+│           ├── variables.tf     # Configurable model ID, max steps, environment name
+│           └── outputs.tf       # API URL, ECR repo URL, Lambda ARN
+├── src/
+│   ├── common/
+│   │   ├── config.py            # Environment variables, MAX_STEPS, TTL settings
+│   │   ├── schemas.py           # Strict Pydantic input/output & streaming event models
+│   │   └── streaming.py         # Progress milestone & token stream emitters
+│   ├── agent/
+│   │   ├── handler.py           # Lambda entrypoint (routes streaming & triage runs)
+│   │   ├── orchestrator.py      # Bounded agent loop (Bedrock reasoning + tool calls)
+│   │   ├── policy_gate.py       # Deterministic rule checks before calling LLM
+│   │   └── memory.py            # Short-term session state & long-term profile store
+│   └── tools/
+│       └── order_tools.py       # Scoped read/write order & idempotent refund tools
+├── tests/
+│   └── unit/
+│       └── test_smoke.py        # Initial unit tests run in VS Code & CI
+├── pyproject.toml               # Python dependencies (boto3, pydantic, pytest, ruff)
+├── docker-compose.yml           # Local Lambda Runtime Interface Emulator (RIE) runner
+└── .gitignore
+
+setup notes are here :--
+https://excel.cloud.microsoft/open/onedrive?wdPreviousSessionSrc=AppHomeWeb&docId=6C043570E2E5EF23%212996&driveId=6C043570E2E5EF23
+
+ecr_repository_url = "113732353370.dkr.ecr.ap-south-1.amazonaws.com/order-triage-agent"

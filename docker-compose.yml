@@ -1,0 +1,11 @@
+services:
+  agent-local:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    container_name: agent-local
+    ports:
+      - "9000:8080"
+    environment:
+      AWS_REGION: ap-south-1
+      MAX_STEPS: "6"
