@@ -1,6 +1,7 @@
 import json
 import os
 import time
+from urllib import response
 import boto3
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -8,6 +9,23 @@ from typing import Any
 from pydantic import BaseModel, Field
 from src.common.streaming import emit_progress
 from boto3.dynamodb.conditions import Key
+
+from typing import Literal
+from pydantic import BaseModel, Field, ValidationError
+
+TriageDecisionType = Literal[
+    "AUTO_APPROVE_REFUND",
+    "REPLACEMENT_OFFERED",
+    "REQUEST_EVIDENCE",
+    "ESCALATE_TO_HUMAN",
+]
+
+class TriageDecision(BaseModel):
+    decision: TriageDecisionType
+    category: str = Field(min_length=1, max_length=100)
+    confidence: float = Field(ge=0.0, le=1.0)
+    reason: str = Field(min_length=1, max_length=1000)
+    next_action: str = Field(min_length=1, max_length=500)
 
 
 class TriageRequest(BaseModel):
@@ -128,7 +146,14 @@ def _invoke_bedrock_triage(
     if raw_text.startswith("```"):
         raw_text = raw_text.strip("`").removeprefix("json").strip()
 
-    return json.loads(raw_text)
+    parsed_triage = json.loads(raw_text)
+
+    try:
+        validated_triage = TriageDecision.model_validate(parsed_triage)
+    except ValidationError as exc:
+        raise ValueError(f"Invalid Bedrock triage response schema: {exc}") from exc
+
+    return validated_triage.model_dump()
 
 
 def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
@@ -139,6 +164,7 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
         "issue_summary", "Customer reported item arrived damaged."
     )
     order_amount = float(event.get("order_amount", 49.99))
+
 
     _emit_progress(
         run_id,

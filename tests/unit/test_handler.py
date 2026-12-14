@@ -239,3 +239,50 @@ def test_invalid_json_from_bedrock_raises_json_decode_error(
         )
 
     assert len(fake_table.put_calls) == 0
+
+@pytest.mark.parametrize(
+    "bad_payload",
+    [
+        # Missing required 'next_action' and 'reason'
+        {
+            "decision": "AUTO_APPROVE_REFUND",
+            "category": "DAMAGED_ITEM",
+            "confidence": 0.9,
+        },
+        # Invalid decision literal
+        {
+            "decision": "FORCE_REFUND",
+            "category": "DAMAGED_ITEM",
+            "confidence": 0.9,
+            "reason": "Damaged box",
+            "next_action": "Refund",
+        },
+        # Confidence out of [0.0, 1.0] range
+        {
+            "decision": "ESCALATE_TO_HUMAN",
+            "category": "MISSING_ITEM",
+            "confidence": 1.45,
+            "reason": "High-value claim",
+            "next_action": "Review manually",
+        },
+    ],
+)
+
+def test_invalid_or_missing_triage_fields_fail_validation_without_persisting(
+    agent_harness, bad_payload: dict
+) -> None:
+    agent_harness.set_reply_json(bad_payload)
+
+    with pytest.raises(ValueError, match="Invalid Bedrock triage response schema"):
+        handler.lambda_handler(
+            {
+                "run_id": "run-bad-schema",
+                "session_id": "sess-bad-schema",
+                "order_id": "ORD-777",
+                "order_amount": 120.0,
+                "issue_summary": "Reported issue",
+            },
+            context=None,
+        )
+
+    assert len(agent_harness.table.put_calls) == 0    
