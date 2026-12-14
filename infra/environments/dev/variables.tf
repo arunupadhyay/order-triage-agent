@@ -1,7 +1,7 @@
 variable "aws_region" {
   type        = string
   description = "AWS region for dev resources"
-  default     = "ap-south-1"
+  default     = "us-east-1"
 }
 
 variable "project_name" {
@@ -13,5 +13,11 @@ variable "project_name" {
 variable "image_tag" {
   type        = string
   description = "Container image tag in ECR"
-  default     = "v1"
+  default     = "v2"
+}
+
+variable "bedrock_model_id" {
+  type        = string
+  description = "Bedrock foundation model or cross-region inference profile ID"
+  default     = "arn:aws:bedrock:us-east-1:113732353370:inference-profile/us.amazon.nova-lite-v1:0"
 }
