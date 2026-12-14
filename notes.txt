@@ -37,4 +37,76 @@ serverless-ai-agent/
 setup notes are here :--
 https://excel.cloud.microsoft/open/onedrive?wdPreviousSessionSrc=AppHomeWeb&docId=6C043570E2E5EF23%212996&driveId=6C043570E2E5EF23
 
-ecr_repository_url = "113732353370.dkr.ecr.ap-south-1.amazonaws.com/order-triage-agent"
+ecr_repository_url = "113732353370.dkr.ecr.us-east-1.amazonaws.com/order-triage-agent"
+
+1.Create and switch to a new branch:--
+    git checkout -b feature/ingtegrate-DynamoDB
+
+2.Stage, commit, and push the branch:
+    git add .
+    git commit -m "Add retry logic to order triage node"
+    git push -u origin feature/add-retry-logic
+
+3. Merge back into main once it works cleanly:
+    git checkout main
+    git merge feature/add-retry-logic
+    git push origin main
+
+
+Build docker command post making changes in the docker file in our case, we have added boto3 to image.
+   # docker build -f docker/Dockerfile -t order-triage-agent:v2 .
+    
+
+docker buildx build -f docker/Dockerfile \
+  --platform linux/amd64 \
+  --provenance=false \
+  --sbom=false \
+  -t 113732353370.dkr.ecr.us-east-1.amazonaws.com/order-triage-agent:v2 \
+  --push .
+
+cd /home/arjun/Videos/udemyCourses/ai_rag_bootcamp/ai-examples/Project/order-triage-agent
+
+# Verify boto3 is present inside the built image
+docker build -t order-triage-agent:v2 .
+docker run --rm --entrypoint python order-triage-agent:v2 -c "import boto3; print(boto3.__version__)"
+
+# Push v2 to ECR
+aws ecr get-login-password --region us-east-1 \
+  docker login --username AWS --password-stdin 113732353370.dkr.ecr.us-east-1.amazonaws.com
+
+-docker tag order-triage-agent:v2 113732353370.dkr.ecr.us-east-1.amazonaws.com/order-triage-agent:v2
+docker push 113732353370.dkr.ecr.us-east-1.amazonaws.com/order-triage-agent:v2
+
+13-Dec-2026
+1.Deploy Image v2 to order-triage-agent-dev
+    cd /home/arjun/Videos/udemyCourses/ai_rag_bootcamp/ai-examples/Project/order-triage-agent/infra/environments/dev
+    terraform apply -var="image_tag=v2"
+Note:- when above command was executed, error occured because in main.tf file, version nos of image was 
+       not changed from v1 to v2.  
+
+2. Watch cloud watch logs in aws :-
+aws logs tail /aws/lambda/order-triage-agent-dev \
+--region us-east-1 \
+--since 05m
+
+3.deployment successfull check using this command:-
+aws lambda get-function-configuration \
+  --function-name order-triage-agent-dev \
+  --region us-east-1 \
+  --query '{State:State,LastUpdateStatus:LastUpdateStatus,LastModified:LastModified,Role:Role}'
+
+4.executon of lamda function is :-
+aws lambda invoke \
+  --function-name order-triage-agent-dev \
+  --region us-east-1 \
+  --cli-binary-format raw-in-base64-out \
+  --payload '{}' \
+  response.json
+cat response.json
+
+14-Dec-2026
+1. we are storing terraform state file from local to S3 bucket.-- done
+2. move the region of the app as we are facing issue with respect to the model quota limitation. -- done
+3. this command read the dynamo db:-
+   aws dynamodb scan --table-name order-triage-agent-dev-state --region us-east-1 --limit 10
+

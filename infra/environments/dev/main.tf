@@ -1,3 +1,48 @@
+data "aws_iam_policy_document" "lambda_runtime_access" {
+  statement {
+    sid    = "DynamoDBStateReadWrite"
+    effect = "Allow"
+
+    actions = [
+      "dynamodb:GetItem",
+      "dynamodb:PutItem",
+      "dynamodb:UpdateItem",
+      "dynamodb:Query",
+    ]
+
+    resources = [
+      aws_dynamodb_table.triage_state.arn,
+    ]
+  }
+
+  statement {
+    sid    = "BedrockInvokeModel"
+    effect = "Allow"
+
+    actions = [
+      "bedrock:InvokeModel",
+      "bedrock:InvokeModelWithResponseStream",
+    ]
+
+    resources = [
+      "arn:aws:bedrock:*::foundation-model/*",
+      "arn:aws:bedrock:${var.aws_region}:113732353370:inference-profile/*",
+    ]
+  }
+}
+
+data "aws_iam_policy_document" "lambda_assume_role" {
+  statement {
+    effect  = "Allow"
+    actions = ["sts:AssumeRole"]
+
+    principals {
+      type        = "Service"
+      identifiers = ["lambda.amazonaws.com"]
+    }
+  }
+}
+
 data "aws_iam_policy_document" "ecr_lambda_pull" {
   statement {
     sid    = "LambdaPullFromEcr"
@@ -26,6 +71,37 @@ resource "aws_ecr_repository_policy" "agent_lambda_pull" {
   policy     = data.aws_iam_policy_document.ecr_lambda_pull.json
 }
 
+resource "aws_dynamodb_table" "triage_state" {
+  name         = "${var.project_name}-dev-state"
+  billing_mode = "PAY_PER_REQUEST"
+  hash_key     = "session_id"
+  range_key    = "run_id"
+
+  attribute {
+    name = "session_id"
+    type = "S"
+  }
+
+  attribute {
+    name = "run_id"
+    type = "S"
+  }
+
+  ttl {
+    attribute_name = "expires_at"
+    enabled        = true
+  }
+
+  point_in_time_recovery {
+    enabled = true
+  }
+}
+
+resource "aws_iam_role_policy" "lambda_runtime_access" {
+  name   = "${var.project_name}-dev-runtime-policy"
+  role   = aws_iam_role.lambda_exec.id
+  policy = data.aws_iam_policy_document.lambda_runtime_access.json
+}
 
 resource "aws_ecr_repository" "agent" {
   name                 = var.project_name
@@ -34,18 +110,6 @@ resource "aws_ecr_repository" "agent" {
 
   image_scanning_configuration {
     scan_on_push = true
-  }
-}
-
-data "aws_iam_policy_document" "lambda_assume_role" {
-  statement {
-    effect  = "Allow"
-    actions = ["sts:AssumeRole"]
-
-    principals {
-      type        = "Service"
-      identifiers = ["lambda.amazonaws.com"]
-    }
   }
 }
 
@@ -70,6 +134,8 @@ resource "aws_lambda_function" "triage_agent" {
   environment {
     variables = {
       ENVIRONMENT = "dev"
+      STATE_TABLE_NAME = aws_dynamodb_table.triage_state.name
+      BEDROCK_MODEL_ID = var.bedrock_model_id
     }
   }
 
