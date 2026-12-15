@@ -6,12 +6,15 @@ import boto3
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
+from botocore.exceptions import ClientError
+from boto3.dynamodb.conditions import Key
 from pydantic import BaseModel, Field
 from src.common.streaming import emit_progress
 from boto3.dynamodb.conditions import Key
-
 from typing import Literal
 from pydantic import BaseModel, Field, ValidationError
+from uuid import uuid4
+
 
 TriageDecisionType = Literal[
     "AUTO_APPROVE_REFUND",
@@ -39,6 +42,7 @@ BEDROCK_MODEL_ID = os.getenv(
     "BEDROCK_MODEL_ID", "anthropic.claude-3-haiku-20240307-v1:0"
 )
 TTL_SECONDS = 30 * 24 * 60 * 60  # 30 days
+LEASE_SECONDS = 120  # 2 minutes
 
 dynamodb = boto3.resource("dynamodb", region_name=AWS_REGION)
 state_table = dynamodb.Table(STATE_TABLE_NAME)
@@ -106,6 +110,71 @@ def _get_session_history(session_id: str) -> list[dict[str, Any]]:
     )
     return [_from_dynamo(item) for item in resp.get("Items", [])]
 
+def _get_existing_run(session_id: str, run_id: str) -> dict[str, Any] | None:
+    resp = state_table.get_item(Key={"session_id": session_id, "run_id": run_id},ConsistentRead=True)
+    return resp.get("Item")
+
+def _load_prior_session_runs(session_id: str,current_run_id: str,limit: int = 5,) -> list[dict[str, Any]]:
+    resp = state_table.query(
+        KeyConditionExpression=Key("session_id").eq(session_id),
+        Limit=limit + 1,
+        ScanIndexForward=False,
+    )
+    prior_runs: list[dict[str, Any]] = []
+    for item in resp.get("Items", []):
+        if item.get("run_id") == current_run_id:
+            continue
+        if item.get("status") != "COMPLETED":
+            continue
+        triage = item.get("triage_result") or {}
+        prior_runs.append(
+            {
+                "run_id": item.get("run_id"),
+                "order_id": item.get("order_id"),
+                "decision": triage.get("decision"),
+                "category": triage.get("category"),
+            }
+        )
+        if len(prior_runs) >= limit:
+            break
+
+    # Restore chronological order for Bedrock context
+    prior_runs.reverse()
+    return prior_runs
+
+def _persist_completed_run(item: dict[str, Any],owner_token: str,) -> dict[str, Any]:
+
+    response = state_table.update_item(
+        Key={
+            "session_id": item["session_id"],
+            "run_id": item["run_id"],
+        },
+        UpdateExpression=(
+            "SET #status = :completed, "
+            "triage_result = :result, "
+            "completed_at = :now, "
+            "order_amount = :amount"
+        ),
+        ConditionExpression=(
+            "#status = :in_progress "
+            "AND owner_token = :owner"
+        ),
+        ExpressionAttributeNames={
+            "#status": "status",
+        },
+        ExpressionAttributeValues={
+            ":completed": "COMPLETED",
+            ":now": int(time.time()),
+            ":result": item["triage_result"],
+            ":amount": item["order_amount"],
+            ":owner": owner_token,
+            ":in_progress": "IN_PROGRESS",
+        },
+        ReturnValues="ALL_NEW",
+    )
+
+    return response["Attributes"]
+
 
 def _invoke_bedrock_triage(
     order_id: str,
@@ -121,7 +190,7 @@ def _invoke_bedrock_triage(
             {
                 "run_id": r.get("run_id"),
                 "order_id": r.get("order_id"),
-                "decision": r.get("triage_result", {}).get("decision"),
+                "decision": r.get("decision"),
             }
             for r in prior_runs
         ],
@@ -155,85 +224,363 @@ def _invoke_bedrock_triage(
 
     return validated_triage.model_dump()
 
+def _to_json_safe(value: Any) -> Any:
+    """Convert DynamoDB Decimal values into standard JSON-serializable Python types."""
+    if isinstance(value, Decimal):
+        return int(value) if value % 1 == 0 else float(value)
+    if isinstance(value, dict):
+        return {k: _to_json_safe(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_to_json_safe(item) for item in value]
+    return value
 
-def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
-    run_id = event.get("run_id", "run-unknown")
-    session_id = event.get("session_id", "sess-unknown")
-    order_id = event.get("order_id", "ORD-UNKNOWN")
-    issue_summary = event.get(
-        "issue_summary", "Customer reported item arrived damaged."
-    )
-    order_amount = float(event.get("order_amount", 49.99))
+def _to_decimal(value: Any) -> Any:
+    """Convert numeric values in nested structures to Decimal for DynamoDB."""
+    if isinstance(value, float):
+        return Decimal(str(value))
+    if isinstance(value, int) and not isinstance(value, bool):
+        return Decimal(value)
+    if isinstance(value, dict):
+        return {k: _to_decimal(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_to_decimal(item) for item in value]
+    return value
 
+def _claim_run(session_id: str,run_id: str,order_id: str,) -> dict[str, Any]:
+
+    now = int(time.time())
+    owner_token = str(uuid4())
+
+    item = {
+        "session_id": session_id,
+        "run_id": run_id,
+        "order_id": order_id,
+        "status": "IN_PROGRESS",
+        "owner_token": owner_token,
+        "lease_until": now + LEASE_SECONDS,
+        "created_at": now,
+        "expires_at": now + TTL_SECONDS,
+    }
+
+    # First attempt: create a new claim.
+    try:
+        state_table.put_item(
+            Item=item,
+            ConditionExpression=(
+                "attribute_not_exists(session_id) "
+                "AND attribute_not_exists(run_id)"
+            ),
+        )
+
+        return {
+            "claimed": True,
+            "owner_token": owner_token,
+        }
+
+    except ClientError as exc:
+        error_code = (exc.response or {}).get(
+            "Error", {}
+        ).get("Code")
+
+        if error_code != "ConditionalCheckFailedException":
+            raise
+
+    # A record already exists. Read its current state.
+    existing = _get_existing_run(session_id, run_id)
+
+    if existing is None:
+        # The record may have expired or been deleted between operations.
+        # Retry the claim on the next request.
+        return {
+            "claimed": False,
+            "status": "RETRY",
+        }
+
+    if existing.get("status") == "COMPLETED":
+        return {
+            "claimed": False,
+            "status": "COMPLETED",
+            "record": existing,
+        }
+
+    now = int(time.time())
+
+    # Allow reclaiming a previously failed run.
+    if existing.get("status") == "FAILED":
+        condition = "#status = :failed"
+        values = {
+            ":failed": "FAILED",
+        }
+
+    # Allow reclaiming an abandoned run after its lease expires.
+    elif (
+        existing.get("status") == "IN_PROGRESS"
+        and int(existing.get("lease_until", 0)) <= now
+    ):
+        condition = (
+            "#status = :in_progress "
+            "AND lease_until = :old_lease"
+        )
+        values = {
+            ":in_progress": "IN_PROGRESS",
+            ":old_lease": existing["lease_until"],
+        }
+
+    else:
+        return {
+            "claimed": False,
+            "status": "IN_PROGRESS",
+            "lease_until": existing.get("lease_until"),
+        }
+
+    # Attempt atomic ownership transfer.
+    try:
+        state_table.update_item(
+            Key={
+                "session_id": session_id,
+                "run_id": run_id,
+            },
+            UpdateExpression=(
+                "SET owner_token = :owner, "
+                "lease_until = :lease, "
+                "updated_at = :now, "
+                "#status = :new_status"
+            ),
+            ConditionExpression=condition,
+            ExpressionAttributeNames={
+                "#status": "status",
+            },
+            ExpressionAttributeValues={
+                **values,
+                ":owner": owner_token,
+                ":lease": now + LEASE_SECONDS,
+                ":now": now,
+                ":new_status": "IN_PROGRESS",
+            },
+        )
+
+        return {
+            "claimed": True,
+            "owner_token": owner_token,
+        }
+
+    except ClientError as exc:
+        error_code = (exc.response or {}).get(
+            "Error", {}
+        ).get("Code")
+
+        if error_code == "ConditionalCheckFailedException":
+            # Another Lambda won the reclaim race.
+            latest = _get_existing_run(session_id, run_id)
+
+            if latest and latest.get("status") == "COMPLETED":
+                return {
+                    "claimed": False,
+                    "status": "COMPLETED",
+                    "record": latest,
+                }
+
+            return {
+                "claimed": False,
+                "status": "IN_PROGRESS",
+                "lease_until": (
+                    latest.get("lease_until") if latest else None
+                ),
+            }
+
+        raise
+
+def _delete_run_record(session_id: str, run_id: str) -> bool:
+    """Delete a run record by (session_id, run_id) from DynamoDB.
+
+    Returns True if deleted, or False if no matching item existed.
+    """
+    clean_session_id = str(session_id or "").strip()
+    clean_run_id = str(run_id or "").strip()
+    if not clean_session_id or not clean_run_id:
+        raise ValueError("session_id and run_id are required")
+
+    try:
+        resp = state_table.delete_item(
+            Key={"session_id": clean_session_id, "run_id": clean_run_id},
+            ConditionExpression="attribute_exists(session_id) AND attribute_exists(run_id)",
+            ReturnValues="ALL_OLD",
+        )
+        return "Attributes" in resp
+    except ClientError as exc:
+        error_code = (exc.response or {}).get("Error", {}).get("Code")
+        if error_code == "ConditionalCheckFailedException":
+            return False
+        raise
+
+def _mark_run_failed(
+    session_id: str,
+    run_id: str,
+    owner_token: str,   
+    error_message: str,
+) -> None:
+
+    try:
+        state_table.update_item(
+            Key={
+                "session_id": session_id,
+                "run_id": run_id,
+            },
+            UpdateExpression=(
+                "SET #status = :failed, "
+                "error_message = :error, "
+                "updated_at = :now"
+            ),
+            ConditionExpression=(
+                "#status = :in_progress "
+                "AND owner_token = :owner"
+            ),
+            ExpressionAttributeNames={
+                "#status": "status",
+            },
+            ExpressionAttributeValues={
+                ":failed": "FAILED",
+                ":in_progress": "IN_PROGRESS",
+                ":owner": owner_token,
+                ":error": error_message[:500],
+                ":now": int(time.time()),
+            },
+        )
+
+    except ClientError as exc:
+        code = (exc.response or {}).get(
+            "Error", {}
+        ).get("Code")
+
+        if code != "ConditionalCheckFailedException":
+            raise
+
+
+def lambda_handler(
+    event: dict[str, Any],
+    context: Any,
+) -> dict[str, Any]:
+
+    session_id = str(event.get("session_id") or "").strip()
+    run_id = str(event.get("run_id") or "").strip()
+    order_id = str(event.get("order_id") or "").strip()
+    issue_summary = str(event.get("issue_summary") or "").strip()
+    order_amount = float(event.get("order_amount", 0.0))
+
+    if not session_id or not run_id or not order_id:
+        raise ValueError(
+            "session_id, run_id, and order_id are required"
+        )
 
     _emit_progress(
-        run_id,
-        session_id,
-        "init_triage",
-        f"Starting triage for order {order_id}...",
+        session_id=session_id,
+        run_id=run_id,
+        step="init_triage",
+        message="Starting order triage",
     )
 
-    # 1. Check idempotency for exact (session_id, run_id)
-    existing = state_table.get_item(
-        Key={"session_id": session_id, "run_id": run_id}
-    ).get("Item")
-    if existing and existing.get("status") == "COMPLETED":
-        clean_existing = _from_dynamo(existing)
+    # 1. Acquire ownership before invoking Bedrock.
+    claim = _claim_run(
+        session_id=session_id,
+        run_id=run_id,
+        order_id=order_id,
+    )
+
+    # 2. Return previously completed result.
+    if claim.get("status") == "COMPLETED":
+        existing = claim["record"]
+
+        return {
+            "statusCode": 200,
+            "run_id": run_id,
+            "session_id": session_id,
+            "order_id": existing.get("order_id", order_id),
+            "status": "cached_completed",
+            "triage_result": _to_json_safe(
+                existing.get("triage_result")
+            ),
+        }
+
+    # 3. Another Lambda owns this run, or a retry is needed.
+    if not claim.get("claimed"):
+        return {
+            "statusCode": 202,
+            "run_id": run_id,
+            "session_id": session_id,
+            "order_id": order_id,
+            "status": claim.get("status", "IN_PROGRESS"),
+            "message": "Run is already being processed or needs retry.",
+            "lease_until": claim.get("lease_until"),
+        }
+
+    owner_token = claim["owner_token"]
+
+    try:
+        # 4. Load previous completed session history.
+        prior_runs = _load_prior_session_runs(
+            session_id=session_id,
+            current_run_id=run_id,
+        )
+
+        # 5. Invoke Bedrock.
+        _emit_progress(
+            session_id=session_id,
+            run_id=run_id,
+            step="bedrock_inference",
+            message="Invoking Bedrock for order triage",
+        )
+
+        triage_result = _invoke_bedrock_triage(
+            order_id=order_id,
+            issue_summary=issue_summary,
+            order_amount=order_amount,
+            prior_runs=prior_runs,
+        )
+
+        now_epoch = int(time.time())
+
+        record = {
+            "session_id": session_id,
+            "run_id": run_id,
+            "order_id": order_id,
+            "order_amount": Decimal(str(order_amount)),
+            "status": "COMPLETED",
+            "triage_result": _to_decimal(triage_result),
+            "created_at": now_epoch,
+            "expires_at": now_epoch + TTL_SECONDS,
+        }
+
+        # 6. Complete only if this Lambda still owns the claim.
+        persisted = _persist_completed_run(
+            record,
+            owner_token,
+        )
+
+        _emit_progress(
+            session_id=session_id,
+            run_id=run_id,
+            step="completed",
+            message="Order triage completed successfully",
+        )
+
         return {
             "statusCode": 200,
             "run_id": run_id,
             "session_id": session_id,
             "order_id": order_id,
-            "status": "cached_completed",
-            "triage_result": clean_existing["triage_result"],
+            "status": "completed",
+            "triage_result": _to_json_safe(
+                persisted.get("triage_result")
+            ),
         }
 
-    # 2. Load prior runs in this session for multi-turn / repeat-claim context
-    prior_runs = _get_session_history(session_id)
-    _emit_progress(
-        run_id,
-        session_id,
-        "state_loaded",
-        f"Loaded {len(prior_runs)} prior run(s) for session {session_id}.",
-    )
+    except Exception as exc:
+        # Mark FAILED only if this execution still owns the claim.
+        _mark_run_failed(
+            session_id=session_id,
+            run_id=run_id,
+            owner_token=owner_token,
+            error_message=str(exc),
+        )
 
-    # 3. Call Amazon Bedrock for triage decision
-    triage_result = _invoke_bedrock_triage(
-        order_id=order_id,
-        issue_summary=issue_summary,
-        order_amount=order_amount,
-        prior_runs=prior_runs,
-    )
-
-    _emit_progress(
-        run_id,
-        session_id,
-        "bedrock_completed",
-        f"Bedrock classified order {order_id} as {triage_result.get('decision')}.",
-    )
-
-    # 4. Persist final run state in DynamoDB
-    now_epoch = int(time.time())
-    item = _to_dynamo(
-        {
-            "session_id": session_id,
-            "run_id": run_id,
-            "order_id": order_id,
-            "order_amount": order_amount,
-            "issue_summary": issue_summary,
-            "status": "COMPLETED",
-            "triage_result": triage_result,
-            "updated_at": _now_iso(),
-            "expires_at": now_epoch + TTL_SECONDS,
-        }
-    )
-    state_table.put_item(Item=item)
-
-    return {
-        "statusCode": 200,
-        "run_id": run_id,
-        "session_id": session_id,
-        "order_id": order_id,
-        "status": "completed",
-        "triage_result": triage_result,
-    }
+        raise

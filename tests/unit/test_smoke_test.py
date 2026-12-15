@@ -1,34 +1,79 @@
 import json
-import os
 from typing import Any
 from unittest.mock import MagicMock
 
-import pytest
-
-os.environ.setdefault("AWS_REGION", "us-east-1")
-os.environ.setdefault("STATE_TABLE_NAME", "order-triage-agent-dev-state")
+from botocore.exceptions import ClientError
 
 from src.agent import handler
 
 
 class _FakeTable:
+    """In-memory DynamoDB table fake used by the smoke test."""
+
     def __init__(self) -> None:
         self.items: dict[tuple[str, str], dict[str, Any]] = {}
+        self.put_calls: list[dict[str, Any]] = []
+        self.query_calls: list[dict[str, Any]] = []
 
     def get_item(self, Key: dict[str, str]) -> dict[str, Any]:
         item = self.items.get((Key["session_id"], Key["run_id"]))
-        return {"Item": item} if item else {}
+        return {"Item": item} if item is not None else {}
 
-    def query(self, **kwargs: Any) -> dict[str, Any]:
-        return {"Items": []}
+    def query(
+            self,
+            KeyConditionExpression=None,
+            Limit=None,
+            ScanIndexForward=True,
+        ):
+        self.query_calls.append({
+            "Limit": Limit,
+            "ScanIndexForward": ScanIndexForward,
+        })
 
-    def put_item(self, Item: dict[str, Any]) -> dict[str, Any]:
-        self.items[(Item["session_id"], Item["run_id"])] = Item
+        # All records in these unit tests can be filtered by a test helper
+        # or by adding an explicit session_id argument to the fake.
+        matching = list(self.items.values())
+
+        matching.sort(
+            key=lambda x: x["run_id"],
+            reverse=not ScanIndexForward,
+        )
+
+        if Limit is not None:
+            matching = matching[:Limit]
+
+        return {"Items": copy.deepcopy(matching)}
+
+
+    def put_item(
+        self,
+        Item: dict[str, Any],
+        ConditionExpression: str | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        key = (Item["session_id"], Item["run_id"])
+        if (
+            ConditionExpression
+            and "attribute_not_exists" in ConditionExpression
+            and key in self.items
+        ):
+            raise ClientError(
+                {
+                    "Error": {
+                        "Code": "ConditionalCheckFailedException",
+                        "Message": "The conditional request failed",
+                    }
+                },
+                "PutItem",
+            )
+
+        self.items[key] = Item
+        self.put_calls.append(Item)
         return {"ResponseMetadata": {"HTTPStatusCode": 200}}
 
 
 def test_lambda_handler_emits_progress(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch, capsys
 ) -> None:
     fake_table = _FakeTable()
     fake_bedrock = MagicMock()
@@ -70,6 +115,7 @@ def test_lambda_handler_emits_progress(
     assert response["session_id"] == "sess-smoke-1"
     assert response["order_id"] == "ORD-1001"
     assert response["status"] == "completed"
+    assert len(fake_table.put_calls) == 1
 
     captured = capsys.readouterr()
     progress_events = [

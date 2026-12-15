@@ -29,6 +29,26 @@ class FakeDynamoTable:
         item = self.items.get((Key["session_id"], Key["run_id"]))
         return {"Item": item} if item is not None else {}
 
+    def put_item(
+            self,
+            Item: dict[str, Any],
+            ConditionExpression: Any = None,
+        ) -> dict[str, Any]:
+        key = (Item["session_id"], Item["run_id"])
+        if ConditionExpression and "attribute_not_exists" in ConditionExpression and key in self.items:
+            raise ClientError(
+                {
+                    "Error": {
+                        "Code": "ConditionalCheckFailedException",
+                        "Message": "The conditional request failed",
+                    }
+                },
+                "PutItem",
+            )
+        self.items[key] = Item
+        self.put_calls.append(Item)
+        return {"ResponseMetadata": {"HTTPStatusCode": 200}}
+
     def query(
         self,
         KeyConditionExpression: Any,
@@ -54,6 +74,33 @@ class FakeDynamoTable:
     def put_item(self, Item: dict[str, Any]) -> dict[str, Any]:
         self.put_calls.append(Item)
         self.items[(Item["session_id"], Item["run_id"])] = Item
+        return {"ResponseMetadata": {"HTTPStatusCode": 200}}
+
+    def _conditional_put_item(
+        items: dict[tuple[str, str], dict[str, Any]],
+        put_calls: list[Any],
+        item: dict[str, Any],
+        condition_expression: Any = None,
+        record_condition: bool = False,
+    ) -> dict[str, Any]:
+        key = (item["session_id"], item["run_id"])
+        if record_condition:
+            put_calls.append({"Item": item, "ConditionExpression": condition_expression})
+        else:
+            put_calls.append(item)
+
+        if condition_expression is not None and key in items:
+            raise ClientError(
+                error_response={
+                    "Error": {
+                        "Code": "ConditionalCheckFailedException",
+                        "Message": "Conditional check failed",
+                    }
+                },
+                operation_name="PutItem",
+            )
+
+        items[key] = item
         return {"ResponseMetadata": {"HTTPStatusCode": 200}}
 
 
