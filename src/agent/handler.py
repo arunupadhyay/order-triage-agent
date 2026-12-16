@@ -1,19 +1,17 @@
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from decimal import Decimal
 import json
 import os
 import time
-from urllib import response
-import boto3
-from datetime import datetime, timezone
-from decimal import Decimal
-from typing import Any
-from botocore.exceptions import ClientError
-from boto3.dynamodb.conditions import Key
-from pydantic import BaseModel, Field
-from src.common.streaming import emit_progress
-from boto3.dynamodb.conditions import Key
-from typing import Literal
-from pydantic import BaseModel, Field, ValidationError
+from typing import Any, Literal
 from uuid import uuid4
+
+import boto3
+from boto3.dynamodb.conditions import Key
+from botocore.config import Config
+from botocore.exceptions import ClientError
+from pydantic import BaseModel, Field, ValidationError
 
 
 TriageDecisionType = Literal[
@@ -22,6 +20,7 @@ TriageDecisionType = Literal[
     "REQUEST_EVIDENCE",
     "ESCALATE_TO_HUMAN",
 ]
+
 
 class TriageDecision(BaseModel):
     decision: TriageDecisionType
@@ -36,17 +35,40 @@ class TriageRequest(BaseModel):
     session_id: str = Field(min_length=1)
     order_id: str = Field(min_length=1)
 
+
 AWS_REGION = os.getenv("AWS_REGION", "us-east-1")
 STATE_TABLE_NAME = os.environ["STATE_TABLE_NAME"]
 BEDROCK_MODEL_ID = os.getenv(
     "BEDROCK_MODEL_ID", "anthropic.claude-3-haiku-20240307-v1:0"
 )
 TTL_SECONDS = 30 * 24 * 60 * 60  # 30 days
-LEASE_SECONDS = 120  # 2 minutes
+
+# Configurable worker pool size for parallel triage execution
+WORKER_COUNT = max(1, int(os.getenv("WORKER_COUNT", os.getenv("MAX_WORKERS", "8"))))
+
+# Keep LEASE_SECONDS strictly above Lambda/worker budget so >120s runs
+# are not prematurely reclaimed by another worker.
+BEDROCK_CONNECT_TIMEOUT_SECONDS = int(os.getenv("BEDROCK_CONNECT_TIMEOUT_SECONDS", "10"))
+BEDROCK_READ_TIMEOUT_SECONDS = int(os.getenv("BEDROCK_READ_TIMEOUT_SECONDS", "240"))
+LAMBDA_TIMEOUT_SECONDS = int(os.getenv("LAMBDA_TIMEOUT_SECONDS", "300"))
+LEASE_SECONDS = int(
+    os.getenv(
+        "LEASE_SECONDS",
+        str(max(LAMBDA_TIMEOUT_SECONDS + 60, BEDROCK_READ_TIMEOUT_SECONDS + 120)),
+    )
+)
 
 dynamodb = boto3.resource("dynamodb", region_name=AWS_REGION)
 state_table = dynamodb.Table(STATE_TABLE_NAME)
-bedrock = boto3.client("bedrock-runtime", region_name=AWS_REGION)
+bedrock = boto3.client(
+    "bedrock-runtime",
+    region_name=AWS_REGION,
+    config=Config(
+        connect_timeout=BEDROCK_CONNECT_TIMEOUT_SECONDS,
+        read_timeout=BEDROCK_READ_TIMEOUT_SECONDS,
+        retries={"max_attempts": 2, "mode": "standard"},
+    ),
+)
 
 SYSTEM_PROMPT = """You are an Order Support & Refund Triage AI Agent.
 Analyze the customer's order details and issue description, then return ONLY valid JSON with these exact keys:
@@ -102,6 +124,42 @@ def _from_dynamo(value: Any) -> Any:
     return value
 
 
+def _to_json_safe(value: Any) -> Any:
+    """Convert DynamoDB Decimal values into standard JSON-serializable Python types."""
+    if isinstance(value, Decimal):
+        return int(value) if value % 1 == 0 else float(value)
+    if isinstance(value, dict):
+        return {k: _to_json_safe(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_to_json_safe(item) for item in value]
+    return value
+
+
+def _to_decimal(value: Any) -> Any:
+    """Convert numeric values in nested structures to Decimal for DynamoDB."""
+    if isinstance(value, float):
+        return Decimal(str(value))
+    if isinstance(value, int) and not isinstance(value, bool):
+        return Decimal(value)
+    if isinstance(value, dict):
+        return {k: _to_decimal(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_to_decimal(item) for item in value]
+    return value
+
+
+def _compute_lease_seconds(context: Any = None) -> int:
+    """Keep lease duration strictly above remaining Lambda budget for >120s safety."""
+    if context is not None and hasattr(context, "get_remaining_time_in_millis"):
+        try:
+            remaining_sec = int(context.get_remaining_time_in_millis() / 1000)
+            if remaining_sec > 0:
+                return max(LEASE_SECONDS, remaining_sec + 60)
+        except Exception:
+            pass
+    return LEASE_SECONDS
+
+
 def _get_session_history(session_id: str) -> list[dict[str, Any]]:
     resp = state_table.query(
         KeyConditionExpression=Key("session_id").eq(session_id),
@@ -110,11 +168,20 @@ def _get_session_history(session_id: str) -> list[dict[str, Any]]:
     )
     return [_from_dynamo(item) for item in resp.get("Items", [])]
 
+
 def _get_existing_run(session_id: str, run_id: str) -> dict[str, Any] | None:
-    resp = state_table.get_item(Key={"session_id": session_id, "run_id": run_id},ConsistentRead=True)
+    resp = state_table.get_item(
+        Key={"session_id": session_id, "run_id": run_id},
+        ConsistentRead=True,
+    )
     return resp.get("Item")
 
-def _load_prior_session_runs(session_id: str,current_run_id: str,limit: int = 5,) -> list[dict[str, Any]]:
+
+def _load_prior_session_runs(
+    session_id: str,
+    current_run_id: str,
+    limit: int = 5,
+) -> list[dict[str, Any]]:
     resp = state_table.query(
         KeyConditionExpression=Key("session_id").eq(session_id),
         Limit=limit + 1,
@@ -138,12 +205,44 @@ def _load_prior_session_runs(session_id: str,current_run_id: str,limit: int = 5,
         if len(prior_runs) >= limit:
             break
 
-    # Restore chronological order for Bedrock context
     prior_runs.reverse()
     return prior_runs
 
-def _persist_completed_run(item: dict[str, Any],owner_token: str,) -> dict[str, Any]:
 
+def _extend_run_lease(
+    session_id: str,
+    run_id: str,
+    owner_token: str,
+    lease_seconds: int,
+) -> bool:
+    """Refresh lease_until before Bedrock inference while fenced by owner_token."""
+    now = int(time.time())
+    try:
+        state_table.update_item(
+            Key={"session_id": session_id, "run_id": run_id},
+            UpdateExpression="SET lease_until = :lease, updated_at = :now",
+            ConditionExpression="#status = :in_progress AND owner_token = :owner",
+            ExpressionAttributeNames={"#status": "status"},
+            ExpressionAttributeValues={
+                ":lease": now + lease_seconds,
+                ":now": now,
+                ":in_progress": "IN_PROGRESS",
+                ":owner": owner_token,
+            },
+        )
+        return True
+    except ClientError as exc:
+        error_code = (exc.response or {}).get("Error", {}).get("Code")
+        if error_code == "ConditionalCheckFailedException":
+            return False
+        raise
+
+
+def _persist_completed_run(
+    item: dict[str, Any],
+    owner_token: str,
+) -> dict[str, Any]:
+    now = int(time.time())
     response = state_table.update_item(
         Key={
             "session_id": item["session_id"],
@@ -153,7 +252,9 @@ def _persist_completed_run(item: dict[str, Any],owner_token: str,) -> dict[str, 
             "SET #status = :completed, "
             "triage_result = :result, "
             "completed_at = :now, "
-            "order_amount = :amount"
+            "order_amount = :amount, "
+            "expires_at = :expires_at "
+            "REMOVE lease_until"
         ),
         ConditionExpression=(
             "#status = :in_progress "
@@ -164,9 +265,10 @@ def _persist_completed_run(item: dict[str, Any],owner_token: str,) -> dict[str, 
         },
         ExpressionAttributeValues={
             ":completed": "COMPLETED",
-            ":now": int(time.time()),
-            ":result": item["triage_result"],
-            ":amount": item["order_amount"],
+            ":now": now,
+            ":result": _to_decimal(item["triage_result"]),
+            ":amount": _to_decimal(item["order_amount"]),
+            ":expires_at": now + TTL_SECONDS,
             ":owner": owner_token,
             ":in_progress": "IN_PROGRESS",
         },
@@ -224,30 +326,13 @@ def _invoke_bedrock_triage(
 
     return validated_triage.model_dump()
 
-def _to_json_safe(value: Any) -> Any:
-    """Convert DynamoDB Decimal values into standard JSON-serializable Python types."""
-    if isinstance(value, Decimal):
-        return int(value) if value % 1 == 0 else float(value)
-    if isinstance(value, dict):
-        return {k: _to_json_safe(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_to_json_safe(item) for item in value]
-    return value
 
-def _to_decimal(value: Any) -> Any:
-    """Convert numeric values in nested structures to Decimal for DynamoDB."""
-    if isinstance(value, float):
-        return Decimal(str(value))
-    if isinstance(value, int) and not isinstance(value, bool):
-        return Decimal(value)
-    if isinstance(value, dict):
-        return {k: _to_decimal(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_to_decimal(item) for item in value]
-    return value
-
-def _claim_run(session_id: str,run_id: str,order_id: str,) -> dict[str, Any]:
-
+def _claim_run(
+    session_id: str,
+    run_id: str,
+    order_id: str,
+    lease_seconds: int = LEASE_SECONDS,
+) -> dict[str, Any]:
     now = int(time.time())
     owner_token = str(uuid4())
 
@@ -257,12 +342,11 @@ def _claim_run(session_id: str,run_id: str,order_id: str,) -> dict[str, Any]:
         "order_id": order_id,
         "status": "IN_PROGRESS",
         "owner_token": owner_token,
-        "lease_until": now + LEASE_SECONDS,
+        "lease_until": now + lease_seconds,
         "created_at": now,
         "expires_at": now + TTL_SECONDS,
     }
 
-    # First attempt: create a new claim.
     try:
         state_table.put_item(
             Item=item,
@@ -271,26 +355,19 @@ def _claim_run(session_id: str,run_id: str,order_id: str,) -> dict[str, Any]:
                 "AND attribute_not_exists(run_id)"
             ),
         )
-
         return {
             "claimed": True,
             "owner_token": owner_token,
+            "lease_until": item["lease_until"],
         }
-
     except ClientError as exc:
-        error_code = (exc.response or {}).get(
-            "Error", {}
-        ).get("Code")
-
+        error_code = (exc.response or {}).get("Error", {}).get("Code")
         if error_code != "ConditionalCheckFailedException":
             raise
 
-    # A record already exists. Read its current state.
     existing = _get_existing_run(session_id, run_id)
 
     if existing is None:
-        # The record may have expired or been deleted between operations.
-        # Retry the claim on the next request.
         return {
             "claimed": False,
             "status": "RETRY",
@@ -305,14 +382,11 @@ def _claim_run(session_id: str,run_id: str,order_id: str,) -> dict[str, Any]:
 
     now = int(time.time())
 
-    # Allow reclaiming a previously failed run.
     if existing.get("status") == "FAILED":
         condition = "#status = :failed"
-        values = {
+        values: dict[str, Any] = {
             ":failed": "FAILED",
         }
-
-    # Allow reclaiming an abandoned run after its lease expires.
     elif (
         existing.get("status") == "IN_PROGRESS"
         and int(existing.get("lease_until", 0)) <= now
@@ -325,7 +399,6 @@ def _claim_run(session_id: str,run_id: str,order_id: str,) -> dict[str, Any]:
             ":in_progress": "IN_PROGRESS",
             ":old_lease": existing["lease_until"],
         }
-
     else:
         return {
             "claimed": False,
@@ -333,8 +406,8 @@ def _claim_run(session_id: str,run_id: str,order_id: str,) -> dict[str, Any]:
             "lease_until": existing.get("lease_until"),
         }
 
-    # Attempt atomic ownership transfer.
     try:
+        new_lease = now + lease_seconds
         state_table.update_item(
             Key={
                 "session_id": session_id,
@@ -353,48 +426,36 @@ def _claim_run(session_id: str,run_id: str,order_id: str,) -> dict[str, Any]:
             ExpressionAttributeValues={
                 **values,
                 ":owner": owner_token,
-                ":lease": now + LEASE_SECONDS,
+                ":lease": new_lease,
                 ":now": now,
                 ":new_status": "IN_PROGRESS",
             },
         )
-
         return {
             "claimed": True,
             "owner_token": owner_token,
+            "lease_until": new_lease,
         }
-
     except ClientError as exc:
-        error_code = (exc.response or {}).get(
-            "Error", {}
-        ).get("Code")
-
+        error_code = (exc.response or {}).get("Error", {}).get("Code")
         if error_code == "ConditionalCheckFailedException":
-            # Another Lambda won the reclaim race.
             latest = _get_existing_run(session_id, run_id)
-
             if latest and latest.get("status") == "COMPLETED":
                 return {
                     "claimed": False,
                     "status": "COMPLETED",
                     "record": latest,
                 }
-
             return {
                 "claimed": False,
                 "status": "IN_PROGRESS",
-                "lease_until": (
-                    latest.get("lease_until") if latest else None
-                ),
+                "lease_until": latest.get("lease_until") if latest else None,
             }
-
         raise
 
-def _delete_run_record(session_id: str, run_id: str) -> bool:
-    """Delete a run record by (session_id, run_id) from DynamoDB.
 
-    Returns True if deleted, or False if no matching item existed.
-    """
+def _delete_run_record(session_id: str, run_id: str) -> bool:
+    """Delete a run record by (session_id, run_id) from DynamoDB."""
     clean_session_id = str(session_id or "").strip()
     clean_run_id = str(run_id or "").strip()
     if not clean_session_id or not clean_run_id:
@@ -413,13 +474,13 @@ def _delete_run_record(session_id: str, run_id: str) -> bool:
             return False
         raise
 
+
 def _mark_run_failed(
     session_id: str,
     run_id: str,
-    owner_token: str,   
+    owner_token: str,
     error_message: str,
 ) -> None:
-
     try:
         state_table.update_item(
             Key={
@@ -429,7 +490,8 @@ def _mark_run_failed(
             UpdateExpression=(
                 "SET #status = :failed, "
                 "error_message = :error, "
-                "updated_at = :now"
+                "updated_at = :now "
+                "REMOVE lease_until"
             ),
             ConditionExpression=(
                 "#status = :in_progress "
@@ -446,62 +508,54 @@ def _mark_run_failed(
                 ":now": int(time.time()),
             },
         )
-
     except ClientError as exc:
-        code = (exc.response or {}).get(
-            "Error", {}
-        ).get("Code")
-
+        code = (exc.response or {}).get("Error", {}).get("Code")
         if code != "ConditionalCheckFailedException":
             raise
 
 
-def lambda_handler(
-    event: dict[str, Any],
-    context: Any,
+def _process_single_triage(
+    payload: dict[str, Any],
+    context: Any = None,
+    worker_count: int = WORKER_COUNT,
 ) -> dict[str, Any]:
-
-    session_id = str(event.get("session_id") or "").strip()
-    run_id = str(event.get("run_id") or "").strip()
-    order_id = str(event.get("order_id") or "").strip()
-    issue_summary = str(event.get("issue_summary") or "").strip()
-    order_amount = float(event.get("order_amount", 0.0))
+    """Execute one triage item with exclusive per-run lease ownership."""
+    session_id = str(payload.get("session_id") or "").strip()
+    run_id = str(payload.get("run_id") or "").strip()
+    order_id = str(payload.get("order_id") or "").strip()
+    issue_summary = str(payload.get("issue_summary") or "").strip()
+    order_amount = float(payload.get("order_amount", 0.0))
 
     if not session_id or not run_id or not order_id:
-        raise ValueError(
-            "session_id, run_id, and order_id are required"
-        )
+        raise ValueError("session_id, run_id, and order_id are required")
+
+    lease_seconds = _compute_lease_seconds(context)
 
     _emit_progress(
         session_id=session_id,
         run_id=run_id,
         step="init_triage",
-        message="Starting order triage",
+        message=f"Starting order triage (worker_pool={worker_count})",
     )
 
-    # 1. Acquire ownership before invoking Bedrock.
     claim = _claim_run(
         session_id=session_id,
         run_id=run_id,
         order_id=order_id,
+        lease_seconds=lease_seconds,
     )
 
-    # 2. Return previously completed result.
     if claim.get("status") == "COMPLETED":
         existing = claim["record"]
-
         return {
             "statusCode": 200,
             "run_id": run_id,
             "session_id": session_id,
             "order_id": existing.get("order_id", order_id),
             "status": "cached_completed",
-            "triage_result": _to_json_safe(
-                existing.get("triage_result")
-            ),
+            "triage_result": _to_json_safe(existing.get("triage_result")),
         }
 
-    # 3. Another Lambda owns this run, or a retry is needed.
     if not claim.get("claimed"):
         return {
             "statusCode": 202,
@@ -516,13 +570,37 @@ def lambda_handler(
     owner_token = claim["owner_token"]
 
     try:
-        # 4. Load previous completed session history.
         prior_runs = _load_prior_session_runs(
             session_id=session_id,
             current_run_id=run_id,
         )
 
-        # 5. Invoke Bedrock.
+        if not _extend_run_lease(
+            session_id=session_id,
+            run_id=run_id,
+            owner_token=owner_token,
+            lease_seconds=lease_seconds,
+        ):
+            latest = _get_existing_run(session_id, run_id)
+            if latest and latest.get("status") == "COMPLETED":
+                return {
+                    "statusCode": 200,
+                    "run_id": run_id,
+                    "session_id": session_id,
+                    "order_id": latest.get("order_id", order_id),
+                    "status": "cached_completed",
+                    "triage_result": _to_json_safe(latest.get("triage_result")),
+                }
+            return {
+                "statusCode": 202,
+                "run_id": run_id,
+                "session_id": session_id,
+                "order_id": order_id,
+                "status": "IN_PROGRESS",
+                "message": "Run ownership changed before inference.",
+                "lease_until": latest.get("lease_until") if latest else None,
+            }
+
         _emit_progress(
             session_id=session_id,
             run_id=run_id,
@@ -538,7 +616,6 @@ def lambda_handler(
         )
 
         now_epoch = int(time.time())
-
         record = {
             "session_id": session_id,
             "run_id": run_id,
@@ -550,7 +627,6 @@ def lambda_handler(
             "expires_at": now_epoch + TTL_SECONDS,
         }
 
-        # 6. Complete only if this Lambda still owns the claim.
         persisted = _persist_completed_run(
             record,
             owner_token,
@@ -569,18 +645,73 @@ def lambda_handler(
             "session_id": session_id,
             "order_id": order_id,
             "status": "completed",
-            "triage_result": _to_json_safe(
-                persisted.get("triage_result")
-            ),
+            "triage_result": _to_json_safe(persisted.get("triage_result")),
         }
 
     except Exception as exc:
-        # Mark FAILED only if this execution still owns the claim.
         _mark_run_failed(
             session_id=session_id,
             run_id=run_id,
             owner_token=owner_token,
             error_message=str(exc),
         )
-
         raise
+
+
+def _run_worker_pool(
+    items: list[dict[str, Any]],
+    context: Any = None,
+    worker_count: int = WORKER_COUNT,
+) -> list[dict[str, Any]]:
+    """Run multiple triage items concurrently up to the configured worker count."""
+    pool_size = max(1, min(int(worker_count), len(items)))
+    if pool_size == 1 or len(items) == 1:
+        return [
+            _process_single_triage(item, context=context, worker_count=worker_count)
+            for item in items
+        ]
+
+    with ThreadPoolExecutor(max_workers=pool_size) as executor:
+        futures = [
+            executor.submit(
+                _process_single_triage,
+                item,
+                context,
+                worker_count,
+            )
+            for item in items
+        ]
+        return [future.result() for future in futures]
+
+
+def lambda_handler(
+    event: dict[str, Any],
+    context: Any,
+) -> dict[str, Any]:
+    worker_count = max(
+        1,
+        int(
+            event.get("worker_count")
+            or event.get("max_workers")
+            or WORKER_COUNT
+        ),
+    )
+
+    # Support multi-item batch payloads if passed directly
+    if isinstance(event.get("items"), list):
+        results = _run_worker_pool(
+            items=event["items"],
+            context=context,
+            worker_count=worker_count,
+        )
+        return {
+            "statusCode": 200,
+            "worker_count": worker_count,
+            "results": results,
+        }
+
+    return _process_single_triage(
+        payload=event,
+        context=context,
+        worker_count=worker_count,
+    )

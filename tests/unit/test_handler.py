@@ -139,19 +139,32 @@ class FakeTable:
             ):
                 raise self._conditional_error()
 
-        # Apply SET assignments from the expression.
-        assignments = UpdateExpression.removeprefix("SET ").split(",")
+        # Apply SET and REMOVE assignments cleanly.
+        update_expr = UpdateExpression.strip()
+        set_section = update_expr
+        remove_section = ""
 
-        for assignment in assignments:
-            field, placeholder = assignment.strip().split(" = ")
-            field = names.get(field.strip(), field.strip())
-            item[field] = copy.deepcopy(values[placeholder.strip()])
+        if " REMOVE " in update_expr:
+            set_section, remove_section = update_expr.split(" REMOVE ", 1)
+
+        if set_section.startswith("SET "):
+            assignments = set_section.removeprefix("SET ").split(",")
+            for assignment in assignments:
+                if not assignment.strip():
+                    continue
+                field, placeholder = assignment.strip().split(" = ", 1)
+                attr_name = names.get(field.strip(), field.strip())
+                value_key = placeholder.strip().split()[0]
+                item[attr_name] = copy.deepcopy(values[value_key])
+
+        if remove_section:
+            for attr in remove_section.split(","):
+                attr_name = names.get(attr.strip(), attr.strip())
+                if attr_name:
+                    item.pop(attr_name, None)
 
         self.items[key] = item
 
-        print("ExpressionAttributeValues:", values)
-        print("UpdateExpression:", UpdateExpression)
-        
         if ReturnValues == "ALL_NEW":
             return {"Attributes": copy.deepcopy(item)}
 
@@ -841,3 +854,203 @@ def test_lambda_handler_validates_required_identifiers():
             },
             None,
         )
+
+
+# ---------------------------------------------------------
+# 8. Additional coverage tests
+# ---------------------------------------------------------
+
+def test_from_dynamo_converts_list_of_decimals():
+    """Covers _from_dynamo list branch (line ~371)."""
+    result = handler._from_dynamo({
+        "values": [Decimal("1.5"), Decimal("2"), {"nested": Decimal("3.25")}],
+    })
+
+    assert result == {
+        "values": [1.5, 2, {"nested": 3.25}],
+    }
+
+
+def test_to_dynamo_converts_list_of_floats():
+    """Covers _to_dynamo list branch."""
+    result = handler._to_dynamo({
+        "values": [0.5, 1.25],
+    })
+
+    assert result["values"] == [Decimal("0.5"), Decimal("1.25")]
+
+
+def test_to_decimal_converts_list_of_numbers():
+    """Covers _to_decimal list branch."""
+    result = handler._to_decimal({
+        "values": [0.5, 2, True],
+    })
+
+    assert result["values"] == [Decimal("0.5"), Decimal("2"), True]
+
+
+def test_to_json_safe_converts_list_of_decimals():
+    """Covers _to_json_safe list branch."""
+    result = handler._to_json_safe({
+        "values": [Decimal("0.5"), Decimal("2")],
+    })
+
+    assert result["values"] == [0.5, 2]
+
+
+def test_extend_run_lease_returns_false_on_condition_failure(
+    fake_table,
+    monkeypatch,
+):
+    """Covers _extend_run_lease ConditionalCheckFailedException path (line ~439-454)."""
+    monkeypatch.setattr(handler.time, "time", lambda: 1000)
+
+    fake_table.items[("session-1", "run-1")] = make_item(
+        status="IN_PROGRESS",
+        owner_token="new-owner",
+        lease_until=1500,
+    )
+
+    result = handler._extend_run_lease(
+        session_id="session-1",
+        run_id="run-1",
+        owner_token="old-owner",
+        lease_seconds=300,
+    )
+
+    assert result is False
+
+
+def test_extend_run_lease_reraises_non_conditional_error(
+    fake_table,
+    monkeypatch,
+):
+    """Covers _extend_run_lease non-conditional ClientError re-raise."""
+
+    def raise_access_denied(**kwargs):
+        raise ClientError(
+            {"Error": {"Code": "AccessDeniedException", "Message": "denied"}},
+            "DynamoDB",
+        )
+
+    monkeypatch.setattr(handler.state_table, "update_item", raise_access_denied)
+
+    with pytest.raises(ClientError):
+        handler._extend_run_lease(
+            session_id="session-1",
+            run_id="run-1",
+            owner_token="owner-1",
+            lease_seconds=300,
+        )
+
+
+def test_persist_completed_run_returns_attributes(fake_table):
+    """Covers _persist_completed_run ReturnValues='ALL_NEW' path (line ~475)."""
+    fake_table.items[("session-1", "run-1")] = make_item(
+        status="IN_PROGRESS",
+        owner_token="owner-1",
+    )
+
+    record = make_item(
+        status="COMPLETED",
+        triage_result={"decision": "AUTO_APPROVE_REFUND"},
+        order_amount=Decimal("50"),
+    )
+
+    result = handler._persist_completed_run(record, "owner-1")
+
+    assert "Attributes" not in result
+    assert result["status"] == "COMPLETED"
+    assert result["completed_at"] == int(time.time())
+
+
+def test_invoke_bedrock_strips_plain_backticks(monkeypatch):
+    """Covers _invoke_bedrock_triage fence stripping when no 'json' prefix (line ~514)."""
+
+    class FakeBedrock:
+        def converse(self, **kwargs):
+            return {
+                "output": {
+                    "message": {
+                        "content": [{
+                            "text": """```
+{
+  "decision": "REPLACEMENT_OFFERED",
+  "category": "WRONG_ITEM",
+  "confidence": 0.8,
+  "reason": "Wrong item shipped.",
+  "next_action": "Send replacement."
+}
+```"""
+                        }]
+                    }
+                }
+            }
+
+    monkeypatch.setattr(handler, "bedrock", FakeBedrock())
+
+    result = handler._invoke_bedrock_triage(
+        order_id="order-1",
+        issue_summary="Wrong item",
+        order_amount=50,
+        prior_runs=[],
+    )
+
+    assert result["decision"] == "REPLACEMENT_OFFERED"
+    assert result["category"] == "WRONG_ITEM"
+
+def test_claim_run_returns_retry_when_existing_disappears(
+    fake_table,
+    monkeypatch,
+):
+    """Covers _claim_run existing is None -> RETRY path (line ~586).
+
+    Simulates the race where put_item fails with ConditionalCheckFailed
+    (key exists), but a concurrent delete removes the record before
+    get_item runs.
+    """
+    monkeypatch.setattr(handler.time, "time", lambda: 1000)
+
+    # Pre-populate so put_item raises ConditionalCheckFailedException.
+    fake_table.items[("session-1", "run-1")] = make_item(
+        status="IN_PROGRESS",
+        owner_token="existing-owner",
+        lease_until=1100,
+    )
+
+    # Simulate the record vanishing between put_item and get_item.
+    def get_none(Key, ConsistentRead=False):
+        fake_table.get_calls.append({
+            "Key": copy.deepcopy(Key),
+            "ConsistentRead": ConsistentRead,
+        })
+        return {}
+
+    monkeypatch.setattr(fake_table, "get_item", get_none)
+
+    result = handler._claim_run("session-1", "run-1", "order-1")
+
+    assert result["claimed"] is False
+    assert result["status"] == "RETRY"
+
+def test_mark_run_failed_reraises_non_conditional_error(
+    fake_table,
+    monkeypatch,
+):
+    """Covers _mark_run_failed non-conditional ClientError re-raise (line ~669)."""
+
+    def raise_access_denied(**kwargs):
+        raise ClientError(
+            {"Error": {"Code": "AccessDeniedException", "Message": "denied"}},
+            "DynamoDB",
+        )
+
+    monkeypatch.setattr(handler.state_table, "update_item", raise_access_denied)
+
+    with pytest.raises(ClientError):
+        handler._mark_run_failed(
+            "session-1",
+            "run-1",
+            "owner-1",
+            "some error",
+        )        

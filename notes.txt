@@ -110,3 +110,11 @@ cat response.json
 3. this command read the dynamo db:-
    aws dynamodb scan --table-name order-triage-agent-dev-state --region us-east-1 --limit 10
 
+FIXED SCOPE OF THIS AGENT IS :-
+1. agent will receive request from kafka 
+2. it should be able to respone order issues
+3. should handle 50000 concurrent session
+4. tools and mcp configuration
+5. HIL feature can be taken
+6. No batch stuff. only live response to the users.
+7. multi worker approach is used.
